@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "scopemux/logging.h"
 #include "scopemux/memory_debug.h"
 
 // Simple hash table for mapping query_type -> ASTNodeType
@@ -153,15 +154,14 @@ void load_node_type_mapping(void) {
 
     // Skip if either is NULL
     if (!query_type || !node_type_str) {
-      fprintf(stderr, "[scopemux] ERROR: NULL mapping entry at index %zu, skipping\n", i);
+      log_error("NULL mapping entry at index %zu, skipping", i);
       continue;
     }
 
     // Validate the mapping before storing
     ASTNodeType node_type = parse_node_type(node_type_str);
     if (node_type == NODE_UNKNOWN && strcmp(node_type_str, "NODE_UNKNOWN") != 0) {
-      fprintf(stderr, "[scopemux] WARNING: Unknown node type: %s, defaulting to NODE_UNKNOWN\n",
-              node_type_str);
+      log_warning("Unknown node type: %s, defaulting to NODE_UNKNOWN", node_type_str);
     }
 
     // Store the mapping
@@ -184,14 +184,13 @@ void load_node_type_mapping(void) {
 ASTNodeType get_node_type_for_query(const char *query_type) {
   // **CRITICAL SAFETY CHECK**: Validate input parameter
   if (!query_type) {
-    fprintf(stderr, "[scopemux] ERROR: NULL query_type passed to get_node_type_for_query\n");
+    log_error("NULL query_type passed to get_node_type_for_query");
     return NODE_UNKNOWN;
   }
 
   // **CRITICAL SAFETY CHECK**: Validate mapping state
   if (mapping_count <= 0 || mapping_count > MAX_MAPPINGS) {
-    fprintf(stderr, "[scopemux] ERROR: Invalid mapping_count: %d (max: %d)\n", mapping_count,
-            MAX_MAPPINGS);
+    log_error("Invalid mapping_count: %d (max: %d)", mapping_count, MAX_MAPPINGS);
     return NODE_UNKNOWN;
   }
 
@@ -199,7 +198,7 @@ ASTNodeType get_node_type_for_query(const char *query_type) {
   for (int i = 0; i < mapping_count; ++i) {
     // Check for corrupted mapping entry
     if (!mappings[i].query_type) {
-      fprintf(stderr, "[scopemux] ERROR: NULL query_type in mapping[%d], skipping\n", i);
+      log_error("NULL query_type in mapping[%d], skipping", i);
       continue;
     }
 
@@ -209,16 +208,14 @@ ASTNodeType get_node_type_for_query(const char *query_type) {
       if (mappings[i].node_type >= 0 && mappings[i].node_type < 256) { // Reasonable bounds
         return mappings[i].node_type;
       } else {
-        fprintf(stderr, "[scopemux] ERROR: Invalid node_type %d for query '%s'\n",
-                mappings[i].node_type, query_type);
+        log_error("Invalid node_type %d for query '%s'", mappings[i].node_type, query_type);
         return NODE_UNKNOWN;
       }
     }
   }
 
   // Log missing mapping (this is expected for some query types)
-  fprintf(stderr, "[scopemux] WARNING: No AST node type mapping for query type: '%s'\n",
-          query_type);
+  log_warning("No AST node type mapping for query type: '%s'", query_type);
   return NODE_UNKNOWN;
 }
 
