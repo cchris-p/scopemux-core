@@ -350,8 +350,13 @@ bool memory_debug_check_corruption(void *ptr) {
 // Memory allocation wrappers
 
 void *memory_debug_malloc(size_t size, const char *file, int line, const char *tag) {
+  // Tracking and bounds checks only apply once memory_debug_init has run.
+  // Without initialization the wrapper behaves like plain malloc so callers
+  // that never initialize the debugger do not pay for canary padding or
+  // untracked-free warnings.
+  bool bounds_active = bounds_check_enabled && initialized;
   size_t alloc_size = size;
-  if (bounds_check_enabled) {
+  if (bounds_active) {
     alloc_size += CANARY_SIZE; // Add space for canary
   }
 
@@ -363,7 +368,7 @@ void *memory_debug_malloc(size_t size, const char *file, int line, const char *t
     return NULL;
   }
 
-  if (bounds_check_enabled) {
+  if (bounds_active) {
     memory_debug_set_canary(ptr, size);
   }
 
@@ -373,8 +378,9 @@ void *memory_debug_malloc(size_t size, const char *file, int line, const char *t
 
 void *memory_debug_calloc(size_t nmemb, size_t size, const char *file, int line, const char *tag) {
   size_t total_size = nmemb * size;
+  bool bounds_active = bounds_check_enabled && initialized;
   size_t alloc_size = total_size;
-  if (bounds_check_enabled) {
+  if (bounds_active) {
     alloc_size += CANARY_SIZE; // Add space for canary
   }
 
@@ -387,7 +393,7 @@ void *memory_debug_calloc(size_t nmemb, size_t size, const char *file, int line,
     return NULL;
   }
 
-  if (bounds_check_enabled) {
+  if (bounds_active) {
     memory_debug_set_canary(ptr, total_size);
   }
 
@@ -399,6 +405,9 @@ void *memory_debug_realloc(void *ptr, size_t size, const char *file, int line, c
   if (!ptr) {
     // If ptr is NULL, realloc behaves like malloc
     return memory_debug_malloc(size, file, line, tag);
+  }
+  if (!tracking_enabled || !initialized) {
+    return realloc(ptr, size);
   }
 
   // Check if this is an untracked pointer
@@ -459,6 +468,10 @@ void memory_debug_free(void *ptr, const char *file, int line) {
   if (!ptr) {
     return; // Free of NULL is a no-op
   }
+  if (!tracking_enabled || !initialized) {
+    free(ptr);
+    return;
+  }
 
   // Check if this is an untracked pointer
   bool was_tracked = false;
@@ -474,9 +487,11 @@ void memory_debug_free(void *ptr, const char *file, int line) {
 
   if (!was_tracked) {
     if (MEMORY_DEBUG_LOGGING) {
-      log_warning("Attempt to free untracked memory at %p in %s:%d - this may be a "
-                  "library-allocated pointer",
-                  ptr, SAFE_STR(file), line);
+      // Library-owned pointers are not tracked; this is diagnostic detail, not
+      // a warning, and is off by default at the production log level.
+      log_debug("Attempt to free untracked memory at %p in %s:%d - this may be a "
+                "library-allocated pointer",
+                ptr, SAFE_STR(file), line);
     }
     free(ptr); // Free it anyway since it might be from a library
     return;

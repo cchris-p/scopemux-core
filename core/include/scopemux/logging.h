@@ -7,13 +7,23 @@
 // Safely handle NULL strings in format specifiers
 #define SAFE_STR(x) ((x) ? (x) : "(null)")
 
-// Log levels
-typedef enum { LOG_DEBUG = 0, LOG_INFO, LOG_WARNING, LOG_ERROR } LogLevel;
+// Log levels. LOG_NONE disables all output.
+typedef enum { LOG_DEBUG = 0, LOG_INFO, LOG_WARNING, LOG_ERROR, LOG_NONE } LogLevel;
+
+// Optional host handler for routing formatted core log messages.
+typedef void (*LogHandler)(LogLevel level, const char *message);
 
 // Centralized logging API
 bool log_init(LogLevel level, const char *log_path);
 void log_cleanup(void);
 void log_set_level(LogLevel level);
+
+/**
+ * @brief Install a host log handler (NULL restores stderr/file output).
+ *
+ * @param handler Handler callback, or NULL
+ */
+void log_set_handler(LogHandler handler);
 
 /**
  * @brief Log a message at the specified level.
