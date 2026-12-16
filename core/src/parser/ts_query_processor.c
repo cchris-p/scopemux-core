@@ -527,8 +527,8 @@ static bool process_query(const char *query_type, TSNode root_node, ParserContex
                 strncmp(clean_capture_name, singular_forms[j], sing_len) == 0) {
               is_main_node = true;
 
-              fprintf(stderr, "[SINGPLUR_DEBUG] Found singular form '%s' in query type '%s'\n",
-                      singular_forms[j], clean_query_type);
+              log_debug("[SINGPLUR_DEBUG] Found singular form '%s' in query type '%s'",
+                        singular_forms[j], clean_query_type);
               break;
             }
           }
@@ -1374,7 +1374,7 @@ bool process_all_ast_queries(TSNode root_node, ParserContext *ctx, ASTNode *ast_
   for (size_t i = 0; i < num_query_types; i++) {
     // Special debug for functions query
     if (query_types[i] && strcmp(query_types[i], "functions") == 0) {
-      fprintf(stderr, "[FUNCTIONS_DEBUG] About to process FUNCTIONS query at index %zu\n", i);
+      log_debug("[FUNCTIONS_DEBUG] About to process FUNCTIONS query at index %zu", i);
     }
 
     // ENHANCED LOGGING: Log query processing start with more detail

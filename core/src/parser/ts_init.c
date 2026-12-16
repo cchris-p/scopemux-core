@@ -79,7 +79,7 @@ char *build_queries_dir_impl(Language language) {
       snprintf(result, len, "%s/%s", env_queries_dir, subdir);
       struct stat st;
       if (stat(result, &st) == 0 && S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "DEBUG: Using environment queries directory: %s\n", result);
+        log_debug("Using environment queries directory: %s", result);
         return result;
       }
       safe_free(result);
@@ -99,7 +99,7 @@ char *build_queries_dir_impl(Language language) {
     size_t len = strlen(paths[i]) + 1 + strlen(subdir) + 1;
     char *result = (char *)safe_malloc(len);
     if (!result) {
-      fprintf(stderr, "ERROR: Failed to allocate memory for queries directory path\n");
+      log_error("Failed to allocate memory for queries directory path");
       continue;
     }
     snprintf(result, len, "%s/%s", paths[i], subdir);
@@ -107,11 +107,11 @@ char *build_queries_dir_impl(Language language) {
     // Verify that the directory exists
     struct stat st;
     if (stat(result, &st) == 0 && S_ISDIR(st.st_mode)) {
-      fprintf(stderr, "DEBUG: Using queries directory: %s\n", result);
+      log_debug("Using queries directory: %s", result);
       return result;
     }
     
-    fprintf(stderr, "DEBUG: Tried queries directory: %s (not found)\n", result);
+    log_debug("Tried queries directory: %s (not found)", result);
     safe_free(result);
   }
 
@@ -120,7 +120,7 @@ char *build_queries_dir_impl(Language language) {
   char *result = (char *)safe_malloc(len);
   if (result) {
     snprintf(result, len, "%s/%s", paths[0], subdir);
-    fprintf(stderr, "WARNING: No queries directory found, using fallback: %s\n", result);
+    log_warning("No queries directory found, using fallback: %s", result);
   }
   return result;
 }
@@ -153,7 +153,7 @@ bool ts_init_parser_impl(ParserContext *ctx, Language language) {
   // Create new parser
   ctx->ts_parser = ts_parser_new();
   if (!ctx->ts_parser) {
-    fprintf(stderr, "Failed to create Tree-sitter parser\n");
+    log_error("Failed to create Tree-sitter parser");
     return false;
   }
 

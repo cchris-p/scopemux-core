@@ -25,11 +25,11 @@
 
 // Controls detailed debug output from the query manager
 // Only enable temporarily when diagnosing issues with query loading or compilation
-#define DIRECT_DEBUG_MODE true
+#define DIRECT_DEBUG_MODE false
 
 // Controls debugging output for query path resolution
 // Shows paths attempted when loading .scm query files
-#define QUERY_PATH_DEBUG_MODE true
+#define QUERY_PATH_DEBUG_MODE false
 
 #define _POSIX_C_SOURCE 200809L // For strdup
 
@@ -237,56 +237,55 @@ void query_manager_free(QueryManager *manager) {
 static char *construct_query_path(const QueryManager *manager, const char *language_name,
                                   const char *query_name) {
   if (!manager || !manager->queries_dir || !language_name || !query_name) {
-    fprintf(stderr,
-            "[QUERY_PATH_DEBUG] Invalid parameters for construct_query_path: manager=%p, "
-            "queries_dir=%s, language_name=%s, query_name=%s\n",
-            (void *)manager,
-            manager ? (manager->queries_dir ? manager->queries_dir : "NULL") : "NULL",
-            language_name ? language_name : "NULL", query_name ? query_name : "NULL");
+    log_debug("[QUERY_PATH_DEBUG] Invalid parameters for construct_query_path: manager=%p, "
+              "queries_dir=%s, language_name=%s, query_name=%s",
+              (void *)manager,
+              manager ? (manager->queries_dir ? manager->queries_dir : "NULL") : "NULL",
+              language_name ? language_name : "NULL", query_name ? query_name : "NULL");
     return NULL;
   }
 
   size_t path_len = strlen(manager->queries_dir) + strlen(language_name) + strlen(query_name) + 7;
   char *full_path = (char *)safe_malloc(path_len);
   if (!full_path) {
-    fprintf(stderr, "[QUERY_PATH_DEBUG] Failed to allocate memory for query path\n");
+    log_error("Failed to allocate memory for query path");
     return NULL;
   }
 
   // Primary path - manager->queries_dir already includes the language subdirectory
   snprintf(full_path, path_len, "%s/%s.scm", manager->queries_dir, query_name);
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Trying primary path: %s\n", full_path);
+  log_debug("[QUERY_PATH_DEBUG] Trying primary path: %s", full_path);
   if (access(full_path, F_OK) == 0) {
-    fprintf(stderr, "[QUERY_PATH_DEBUG] SUCCESS: Found query at primary path: %s\n", full_path);
+    log_debug("[QUERY_PATH_DEBUG] SUCCESS: Found query at primary path: %s", full_path);
     return full_path;
   }
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Primary path not found: %s (error: %s)\n", full_path,
-          strerror(errno));
+  log_debug("[QUERY_PATH_DEBUG] Primary path not found: %s (error: %s)", full_path,
+            strerror(errno));
 
   // Fallback path
   snprintf(full_path, path_len, "/home/matrillo/apps/scopemux/queries/%s/%s.scm", language_name,
            query_name);
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Trying fallback path: %s\n", full_path);
+  log_debug("[QUERY_PATH_DEBUG] Trying fallback path: %s", full_path);
   if (access(full_path, F_OK) == 0) {
-    fprintf(stderr, "[QUERY_PATH_DEBUG] SUCCESS: Found query at fallback path: %s\n", full_path);
+    log_debug("[QUERY_PATH_DEBUG] SUCCESS: Found query at fallback path: %s", full_path);
     return full_path;
   }
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Fallback path not found: %s (error: %s)\n", full_path,
-          strerror(errno));
+  log_debug("[QUERY_PATH_DEBUG] Fallback path not found: %s (error: %s)", full_path,
+            strerror(errno));
 
   // Try another fallback with relative path
   snprintf(full_path, path_len, "./queries/%s/%s.scm", language_name, query_name);
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Trying relative fallback path: %s\n", full_path);
+  log_debug("[QUERY_PATH_DEBUG] Trying relative fallback path: %s", full_path);
   if (access(full_path, F_OK) == 0) {
-    fprintf(stderr, "[QUERY_PATH_DEBUG] SUCCESS: Found query at relative fallback path: %s\n",
-            full_path);
+    log_debug("[QUERY_PATH_DEBUG] SUCCESS: Found query at relative fallback path: %s",
+              full_path);
     return full_path;
   }
-  fprintf(stderr, "[QUERY_PATH_DEBUG] Relative fallback path not found: %s (error: %s)\n",
-          full_path, strerror(errno));
+  log_debug("[QUERY_PATH_DEBUG] Relative fallback path not found: %s (error: %s)",
+            full_path, strerror(errno));
 
-  fprintf(stderr, "[QUERY_PATH_DEBUG] FAILED: Query file not found at any path: %s/%s.scm\n",
-          language_name, query_name);
+  log_debug("[QUERY_PATH_DEBUG] FAILED: Query file not found at any path: %s/%s.scm",
+            language_name, query_name);
 
   safe_free(full_path);
   return NULL;
@@ -308,7 +307,7 @@ static char *read_query_file(const char *file_path, uint32_t *content_len) {
   // Open the file
   FILE *file = fopen(file_path, "rb");
   if (!file) {
-    fprintf(stderr, "Failed to open query file: %s (error: %s)\n", file_path, strerror(errno));
+    log_error("Failed to open query file: %s (error: %s)", file_path, strerror(errno));
     return NULL;
   }
 
@@ -316,7 +315,7 @@ static char *read_query_file(const char *file_path, uint32_t *content_len) {
   fseek(file, 0, SEEK_END);
   long file_size = ftell(file);
   if (file_size < 0) {
-    fprintf(stderr, "Failed to determine query file size: %s\n", file_path);
+    log_error("Failed to determine query file size: %s", file_path);
     fclose(file);
     return NULL;
   }
@@ -325,7 +324,7 @@ static char *read_query_file(const char *file_path, uint32_t *content_len) {
   // Allocate buffer for the file content
   char *content = (char *)safe_malloc(file_size + 1); // +1 for null terminator
   if (!content) {
-    fprintf(stderr, "Failed to allocate memory for query content\n");
+    log_error("Failed to allocate memory for query content");
     fclose(file);
     return NULL;
   }
@@ -335,7 +334,7 @@ static char *read_query_file(const char *file_path, uint32_t *content_len) {
   fclose(file);
 
   if (bytes_read != (size_t)file_size) {
-    fprintf(stderr, "Failed to read entire query file: %s\n", file_path);
+    log_error("Failed to read entire query file: %s", file_path);
     safe_free(content);
     return NULL;
   }
@@ -401,9 +400,9 @@ static const TSQuery *compile_query(const TSLanguage *language, const char *quer
     if (error_offset && *error_offset < query_len) {
       uint32_t start = *error_offset > 20 ? *error_offset - 20 : 0;
       uint32_t end = *error_offset + 20 < query_len ? *error_offset + 20 : query_len;
-      fprintf(stderr, "[QUERY_DEBUG] Query error context: ...%.*s[ERROR]%.*s...\n",
-              *error_offset - start, query_str + start, end - *error_offset,
-              query_str + *error_offset);
+      log_error("[QUERY_DEBUG] Query error context: ...%.*s[ERROR]%.*s...",
+                *error_offset - start, query_str + start, end - *error_offset,
+                query_str + *error_offset);
     }
     // Temporarily commenting this out
     // fprintf(stderr, "[QUERY_DEBUG] Loaded query content:\n%s\n", query_str);
@@ -505,8 +504,7 @@ static bool cache_query(QueryManager *manager, int lang_idx, const char *query_n
   // Check if we've reached the maximum number of queries for this language
   size_t query_count = manager->query_counts[lang_idx];
   if (query_count >= manager->max_queries_per_language) {
-    fprintf(stderr, "Cannot cache query: maximum number of queries reached for language %d\n",
-            lang_idx);
+    log_error("Cannot cache query: maximum number of queries reached for language %d", lang_idx);
     return false;
   }
 
@@ -575,29 +573,27 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
 
   // Direct debug output - only shown when debug mode is enabled
   if (DIRECT_DEBUG_MODE) {
-    fprintf(stderr,
-            "DIRECT DEBUG: Entered query_manager_get_query for language %d, query_name: %s\n",
-            language, query_name ? query_name : "NULL");
-    fflush(stderr);
+    log_debug("DIRECT DEBUG: Entered query_manager_get_query for language %d, query_name: %s",
+              language, query_name ? query_name : "NULL");
   }
 
   // SPECIAL CASE: For "functions" query, try a simple fallback query if normal loading fails
   bool is_functions_query = (strcmp(query_name, "functions") == 0);
 
   if (is_functions_query) {
-    fprintf(stderr, "[FUNCTIONS_DEBUG] *** DETECTED functions query request ***\n");
+    log_debug("[FUNCTIONS_DEBUG] DETECTED functions query request");
   }
 
   // Step 1: Find language index
   size_t lang_idx = get_language_index(q_manager, language);
   if (lang_idx == (size_t)-1) {
-    fprintf(stderr, "Unsupported language %d in query_manager_get_query\n", language);
+    log_error("Unsupported language %d in query_manager_get_query", language);
     return NULL;
   }
 
   // Check if corresponding Tree-sitter language object is available
   if (!q_manager->languages[lang_idx]) {
-    fprintf(stderr, "No Tree-sitter language object available for language %d\n", language);
+    log_error("No Tree-sitter language object available for language %d", language);
     return NULL;
   }
 
@@ -611,14 +607,14 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
   // Step 3: Query not found in cache, need to load and compile it
   const TSLanguage *ts_language = q_manager->languages[lang_idx];
   if (!ts_language) {
-    fprintf(stderr, "No Tree-sitter language object available for language %d\n", language);
+    log_error("No Tree-sitter language object available for language %d", language);
     return NULL;
   }
 
   // Get the language name string for file path construction
   const char *lang_name = get_language_name(language);
   if (!lang_name) {
-    fprintf(stderr, "Could not determine language name for language %d\n", language);
+    log_error("Could not determine language name for language %d", language);
     return NULL;
   }
 
@@ -627,7 +623,7 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
 
   // If we couldn't find the query file and this is a functions query, try a simple fallback
   if (!query_path && is_functions_query) {
-    fprintf(stderr, "[QUERY_DEBUG] Using simple fallback query for functions\n");
+    log_debug("[QUERY_DEBUG] Using simple fallback query for functions");
 
     // Simple query that should match any function definition or declaration
     const char *simple_query = "(function_definition) @function";
@@ -637,18 +633,18 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
         compile_query(ts_language, simple_query, strlen(simple_query), &error_offset);
 
     if (query) {
-      fprintf(stderr, "[QUERY_DEBUG] Successfully compiled simple fallback query\n");
+      log_debug("[QUERY_DEBUG] Successfully compiled simple fallback query");
 
       // Cache the compiled query for future use
       if (!cache_query(q_manager, lang_idx, query_name, query)) {
-        fprintf(stderr, "Failed to cache simple fallback query\n");
+        log_error("Failed to cache simple fallback query");
         ts_query_delete((TSQuery *)query); // Cast away const
         return NULL;
       }
 
       return query;
     } else {
-      fprintf(stderr, "[QUERY_DEBUG] Failed to compile simple fallback query\n");
+      log_error("Failed to compile simple fallback query");
     }
 
     return NULL;
@@ -675,7 +671,7 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
   // safe_free(query_path); // Free the path string as we don't need it anymore
 
   if (!query_content) {
-    fprintf(stderr, "Failed to read query file for %s/%s\n", lang_name, query_name);
+    log_error("Failed to read query file for %s/%s", lang_name, query_name);
     return NULL;
   }
 
@@ -685,13 +681,13 @@ const TSQuery *query_manager_get_query(QueryManager *q_manager, Language languag
   safe_free(query_content); // Free the file content as we don't need it anymore
 
   if (!query) {
-    fprintf(stderr, "Failed to compile query %s/%s\n", lang_name, query_name);
+    log_error("Failed to compile query %s/%s", lang_name, query_name);
     return NULL;
   }
 
   // Cache the compiled query for future use
   if (!cache_query(q_manager, lang_idx, query_name, query)) {
-    fprintf(stderr, "Failed to cache query %s/%s\n", lang_name, query_name);
+    log_error("Failed to cache query %s/%s", lang_name, query_name);
     ts_query_delete((TSQuery *)query); // Cast away const
     return NULL;
   }
