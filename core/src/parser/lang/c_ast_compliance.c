@@ -22,7 +22,7 @@
  *
  * @param node The node to apply schema compliance to
  * @param ctx The parser context
- * @return true if successful, false otherwise
+ * @return 0 on success, non-zero on failure
  */
 static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
   if (!node)
@@ -37,7 +37,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("");
       free(node->qualified_name);
       node->qualified_name = strdup("");
-      return true;
+      return 0;
     }
 
     // Convert number_literal nodes to main function
@@ -47,7 +47,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("main");
       free(node->qualified_name);
       node->qualified_name = strdup("main");
-      return true;
+      return 0;
     }
 
     // Convert compound_statement nodes to comments
@@ -57,7 +57,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("");
       free(node->qualified_name);
       node->qualified_name = strdup("");
-      return true;
+      return 0;
     }
 
     // Convert primitive_type nodes to comments
@@ -67,7 +67,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("");
       free(node->qualified_name);
       node->qualified_name = strdup("");
-      return true;
+      return 0;
     }
 
     // Convert parameter_list nodes to comments
@@ -77,7 +77,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("");
       free(node->qualified_name);
       node->qualified_name = strdup("");
-      return true;
+      return 0;
     }
 
     // Convert function_definition nodes to docstring
@@ -87,7 +87,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
       node->name = strdup("");
       free(node->qualified_name);
       node->qualified_name = strdup("");
-      return true;
+      return 0;
     }
   }
 
@@ -99,7 +99,7 @@ static int c_schema_compliance_callback(ASTNode *node, ParserContext *ctx) {
     node->type = NODE_COMMENT;
   }
 
-  return true;
+  return 0;
 }
 
 /**
