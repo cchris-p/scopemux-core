@@ -468,6 +468,7 @@ typedef struct {
   bool name_match;
   bool text_match;
   bool relationship_match;
+  char *matched_terms; ///< Comma-separated query terms that matched this block
 } ProjectSearchHit;
 
 /**
@@ -548,6 +549,10 @@ typedef struct ProjectContext {
   ProjectSearchIndexEntry *search_index_entries;
   size_t search_index_entry_count;
   bool search_index_ready;
+
+  // Derived tokenized keyword postings index (`SCOPE-022`); opaque here and
+  // owned by the tiered-context search implementation.
+  void *keyword_index;
 
   // Incremental indexing state (WI-018). Reverse edges drive the dirty-set
   // closure; the pending dirty set is expanded when a file is marked dirty and
@@ -955,6 +960,47 @@ bool project_context_build_tiered_context(ProjectContext *project,
 bool project_context_search_info_blocks(ProjectContext *project,
                                         const ProjectSearchRequest *request,
                                         ProjectSearchResult *out_result);
+
+/**
+ * @brief Return the derived core-idea keyword list for one block (`SCOPE-022`).
+ *
+ * The returned string is owned by the project context and stays valid until
+ * the next search-index rebuild or project destruction. Returns NULL when the
+ * block is unknown or the search index cannot be built.
+ *
+ * @param project Project context
+ * @param block_id Canonical InfoBlock id
+ * @return const char* Comma-separated top keywords, or NULL
+ */
+const char *project_context_block_core_keywords(ProjectContext *project, const char *block_id);
+
+/**
+ * @brief Save the disposable derived map/search snapshot to a binary file.
+ *
+ * The snapshot covers the canonical InfoBlock registry and its search index
+ * (block text, token text, related links, and derived keywords). It is
+ * distinct from the durable plan-node store and may be discarded or rebuilt
+ * at any time.
+ *
+ * @param project Project context
+ * @param path Destination file path
+ * @return bool True on success, false on build or I/O failure
+ */
+bool project_context_derived_snapshot_save(ProjectContext *project, const char *path);
+
+/**
+ * @brief Load a derived map/search snapshot from a binary file.
+ *
+ * Replaces the current derived registry/search index with the cached one. The
+ * caller is responsible for validating the cache key and confirming the source
+ * files still match before relying on freshness. Parser contexts and durable
+ * plan nodes are not restored by this call.
+ *
+ * @param project Project context
+ * @param path Source file path
+ * @return bool True on success, false on validation or I/O failure
+ */
+bool project_context_derived_snapshot_load(ProjectContext *project, const char *path);
 
 /**
  * @brief Build a token-aware prompt package for downstream LLM or tool consumers.

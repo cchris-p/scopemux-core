@@ -2,6 +2,8 @@
 
 #include "project_context_internal.h"
 #include "scopemux/project_context.h"
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,7 @@ typedef struct {
 struct ProjectSearchIndexEntry {
   const ProjectInfoBlock *block;
   char *normalized_text;
+  char *keyword_text;
   const ProjectInfoBlock **related_blocks;
   size_t related_block_count;
   size_t related_block_capacity;
@@ -25,6 +28,448 @@ typedef struct {
   ProjectSearchHit hit;
   size_t original_index;
 } SearchHitRank;
+
+static bool project_context_build_search_index(ProjectContext *project);
+
+typedef struct {
+  char *term;
+  double weight;
+} TokenOcc;
+
+typedef struct {
+  TokenOcc *items;
+  size_t count;
+  size_t capacity;
+} TokenOccList;
+
+typedef struct {
+  char *term;
+  size_t block_index;
+  double weight;
+} KeywordPosting;
+
+typedef struct {
+  char *term;
+  size_t start;
+  size_t count;
+  size_t df;
+  double idf;
+} KeywordTerm;
+
+typedef struct {
+  KeywordTerm *terms;
+  size_t term_count;
+  KeywordPosting *postings;
+  size_t posting_count;
+  char **block_keywords;
+  size_t block_count;
+} ProjectKeywordIndex;
+
+static bool keyword_is_stopword(const char *term) {
+  static const char *const stopwords[] = {
+      "a",      "about",  "alone",   "an",     "and",    "are",    "as",
+      "at",     "attaching", "be",   "by",     "calling", "can",   "context",
+      "could",  "defined", "do",     "does",   "for",    "from",   "had",
+      "has",    "have",   "how",     "in",     "into",   "is",     "it",
+      "its",    "of",     "on",      "or",     "over",   "than",   "that",
+      "the",    "then",   "these",   "this",   "those",  "to",     "was",
+      "were",   "what",   "when",    "where",  "which",  "who",    "with",
+      "without","workspace","you",   "your",   NULL};
+  for (size_t i = 0; stopwords[i]; i++) {
+    if (strcmp(term, stopwords[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool token_occ_push_bounds(TokenOccList *list, const char *start, size_t len,
+                                  double weight) {
+  char *term;
+  size_t i;
+
+  if (!list || !start || len < 2) {
+    return true;
+  }
+  term = malloc(len + 1);
+  if (!term) {
+    return false;
+  }
+  for (i = 0; i < len; i++) {
+    char ch = start[i];
+    term[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+  }
+  term[len] = '\0';
+  if (keyword_is_stopword(term)) {
+    free(term);
+    return true;
+  }
+  if (list->count >= list->capacity) {
+    size_t next_capacity = list->capacity > 0 ? list->capacity * 2 : 32;
+    TokenOcc *next = realloc(list->items, next_capacity * sizeof(*next));
+    if (!next) {
+      free(term);
+      return false;
+    }
+    list->items = next;
+    list->capacity = next_capacity;
+  }
+  list->items[list->count].term = term;
+  list->items[list->count].weight = weight;
+  list->count++;
+  return true;
+}
+
+static bool tokenize_text_into(const char *text, double weight, TokenOccList *list) {
+  char token[256];
+  size_t token_len = 0;
+
+  if (!list || !text) {
+    return true;
+  }
+  for (size_t i = 0;; i++) {
+    unsigned char ch = (unsigned char)text[i];
+    bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                 (ch >= '0' && ch <= '9');
+    bool boundary = false;
+    if (alnum && token_len > 0) {
+      char prev = token[token_len - 1];
+      if (ch >= 'A' && ch <= 'Z' &&
+          ((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9'))) {
+        boundary = true;
+      }
+    }
+    if (boundary) {
+      if (!token_occ_push_bounds(list, token, token_len, weight)) {
+        return false;
+      }
+      token_len = 0;
+    }
+    if (alnum) {
+      if (token_len < sizeof(token) - 1) {
+        token[token_len++] = (char)ch;
+      } else {
+        if (!token_occ_push_bounds(list, token, token_len, weight)) {
+          return false;
+        }
+        token_len = 0;
+        token[token_len++] = (char)ch;
+      }
+    } else if (token_len > 0) {
+      if (!token_occ_push_bounds(list, token, token_len, weight)) {
+        return false;
+      }
+      token_len = 0;
+    }
+    if (ch == '\0') {
+      break;
+    }
+  }
+  return true;
+}
+
+static int compare_token_occ(const void *left, const void *right) {
+  const TokenOcc *a = left;
+  const TokenOcc *b = right;
+  return strcmp(a->term, b->term);
+}
+
+static void token_occ_list_finalize(TokenOccList *list) {
+  size_t write_index = 0;
+  if (!list || list->count == 0) {
+    return;
+  }
+  qsort(list->items, list->count, sizeof(*list->items), compare_token_occ);
+  for (size_t i = 0; i < list->count; i++) {
+    if (write_index > 0 &&
+        strcmp(list->items[write_index - 1].term, list->items[i].term) == 0) {
+      list->items[write_index - 1].weight += list->items[i].weight;
+      free(list->items[i].term);
+    } else {
+      if (write_index != i) {
+        list->items[write_index] = list->items[i];
+      }
+      write_index++;
+    }
+  }
+  list->count = write_index;
+}
+
+static void token_occ_list_free(TokenOccList *list) {
+  if (!list) {
+    return;
+  }
+  for (size_t i = 0; i < list->count; i++) {
+    free(list->items[i].term);
+  }
+  free(list->items);
+  memset(list, 0, sizeof(*list));
+}
+
+static int compare_keyword_posting(const void *left, const void *right) {
+  const KeywordPosting *a = left;
+  const KeywordPosting *b = right;
+  int by_term = strcmp(a->term, b->term);
+  if (by_term != 0) {
+    return by_term;
+  }
+  if (a->block_index < b->block_index) {
+    return -1;
+  }
+  if (a->block_index > b->block_index) {
+    return 1;
+  }
+  return 0;
+}
+
+static void project_context_clear_keyword_index(ProjectContext *project) {
+  ProjectKeywordIndex *index;
+  if (!project || !project->keyword_index) {
+    return;
+  }
+  index = (ProjectKeywordIndex *)project->keyword_index;
+  for (size_t i = 0; i < index->posting_count; i++) {
+    free(index->postings[i].term);
+  }
+  free(index->postings);
+  for (size_t i = 0; i < index->term_count; i++) {
+    free(index->terms[i].term);
+  }
+  free(index->terms);
+  for (size_t i = 0; i < index->block_count; i++) {
+    free(index->block_keywords[i]);
+  }
+  free(index->block_keywords);
+  free(index);
+  project->keyword_index = NULL;
+}
+
+static bool block_keyword_list_contains(const char *keywords, const char *term) {
+  size_t term_len;
+  const char *cursor;
+  if (!keywords || !term || term[0] == '\0') {
+    return false;
+  }
+  term_len = strlen(term);
+  cursor = keywords;
+  while (*cursor) {
+    const char *end = strchr(cursor, ',');
+    size_t len = end ? (size_t)(end - cursor) : strlen(cursor);
+    if (len == term_len && strncmp(cursor, term, term_len) == 0) {
+      return true;
+    }
+    if (!end) {
+      break;
+    }
+    cursor = end + 1;
+  }
+  return false;
+}
+
+typedef struct {
+  const char *term;
+  double score;
+} TopKeyword;
+
+static void top_keyword_insert(TopKeyword *top, size_t *count, size_t max,
+                               const char *term, double score) {
+  size_t pos;
+  if (!top || !count || max == 0) {
+    return;
+  }
+  if (*count < max) {
+    pos = (*count)++;
+  } else {
+    size_t worst = 0;
+    for (size_t i = 1; i < max; i++) {
+      if (top[i].score < top[worst].score) {
+        worst = i;
+      }
+    }
+    if (score <= top[worst].score) {
+      return;
+    }
+    pos = worst;
+  }
+  while (pos > 0 && top[pos - 1].score < score) {
+    top[pos] = top[pos - 1];
+    pos--;
+  }
+  top[pos].term = term;
+  top[pos].score = score;
+}
+
+static bool project_context_build_keyword_index(ProjectContext *project) {
+  ProjectKeywordIndex *index;
+  KeywordPosting *postings = NULL;
+  size_t posting_count = 0;
+  size_t posting_capacity = 0;
+  size_t block_count;
+  size_t i;
+
+  if (!project) {
+    return false;
+  }
+  if (project->keyword_index) {
+    return true;
+  }
+  if (!project_context_build_search_index(project)) {
+    return false;
+  }
+  block_count = project->search_index_entry_count;
+  index = calloc(1, sizeof(*index));
+  if (!index) {
+    return false;
+  }
+  index->block_count = block_count;
+
+  for (i = 0; i < block_count; i++) {
+    const struct ProjectSearchIndexEntry *entry = &project->search_index_entries[i];
+    const ProjectInfoBlock *block = entry->block;
+    TokenOccList tokens = {0};
+
+    if (!block) {
+      continue;
+    }
+    if (!tokenize_text_into(entry->keyword_text, 1.0, &tokens) ||
+        !tokenize_text_into(block->id, 2.0, &tokens) ||
+        !tokenize_text_into(block->name, 4.0, &tokens) ||
+        !tokenize_text_into(block->qualified_name, 4.0, &tokens) ||
+        !tokenize_text_into(block->file_path, 2.0, &tokens)) {
+      token_occ_list_free(&tokens);
+      goto build_fail;
+    }
+    token_occ_list_finalize(&tokens);
+    for (size_t t = 0; t < tokens.count; t++) {
+      if (posting_count >= posting_capacity) {
+        size_t next_capacity = posting_capacity > 0 ? posting_capacity * 2 : 256;
+        KeywordPosting *next = realloc(postings, next_capacity * sizeof(*next));
+        if (!next) {
+          token_occ_list_free(&tokens);
+          goto build_fail;
+        }
+        postings = next;
+        posting_capacity = next_capacity;
+      }
+      postings[posting_count].term = strdup(tokens.items[t].term);
+      if (!postings[posting_count].term) {
+        token_occ_list_free(&tokens);
+        goto build_fail;
+      }
+      postings[posting_count].block_index = i;
+      postings[posting_count].weight = tokens.items[t].weight;
+      posting_count++;
+    }
+    token_occ_list_free(&tokens);
+  }
+
+  if (posting_count > 1) {
+    qsort(postings, posting_count, sizeof(*postings), compare_keyword_posting);
+  }
+
+  // Group sorted postings into term records.
+  size_t term_count = 0;
+  for (i = 0; i < posting_count; i++) {
+    if (i == 0 || strcmp(postings[i].term, postings[i - 1].term) != 0) {
+      term_count++;
+    }
+  }
+  if (term_count > 0) {
+    index->terms = calloc(term_count, sizeof(*index->terms));
+    if (!index->terms) {
+      goto build_fail;
+    }
+  }
+  size_t term_index = 0;
+  i = 0;
+  while (i < posting_count) {
+    size_t start = i;
+    size_t df = 0;
+    while (i < posting_count && strcmp(postings[i].term, postings[start].term) == 0) {
+      df++;
+      i++;
+    }
+    index->terms[term_index].term = strdup(postings[start].term);
+    if (!index->terms[term_index].term) {
+      goto build_fail;
+    }
+    index->terms[term_index].start = start;
+    index->terms[term_index].count = i - start;
+    index->terms[term_index].df = df;
+    double denominator = (double)df + 0.5;
+    double numerator = (double)(block_count > 0 ? block_count : 1) - (double)df + 0.5;
+    double ratio = numerator > 0.0001 ? numerator / denominator : 1.0;
+    index->terms[term_index].idf = log(ratio + 1.0);
+    if (index->terms[term_index].idf <= 0.0) {
+      index->terms[term_index].idf = 0.1;
+    }
+    term_index++;
+  }
+  index->term_count = term_count;
+  index->postings = postings;
+  index->posting_count = posting_count;
+  postings = NULL;
+
+  // Derive a compact top-8 core-idea keyword list per block.
+  if (block_count > 0) {
+    index->block_keywords = calloc(block_count, sizeof(*index->block_keywords));
+    if (!index->block_keywords) {
+      goto build_fail;
+    }
+    TopKeyword(*tops)[8] = calloc(block_count, sizeof(*tops));
+    size_t *top_counts = calloc(block_count, sizeof(*top_counts));
+    if (!tops || !top_counts) {
+      free(tops);
+      free(top_counts);
+      goto build_fail;
+    }
+    for (size_t t = 0; t < index->term_count; t++) {
+      const KeywordTerm *term = &index->terms[t];
+      for (size_t p = term->start; p < term->start + term->count; p++) {
+        const KeywordPosting *posting = &index->postings[p];
+        double normalized_tf =
+            (posting->weight * 2.2) / (posting->weight + 1.2);
+        double score = term->idf * normalized_tf;
+        top_keyword_insert(tops[posting->block_index], &top_counts[posting->block_index], 8,
+                           term->term, score);
+      }
+    }
+    for (size_t b = 0; b < block_count; b++) {
+      size_t total_len = 1;
+      for (size_t k = 0; k < top_counts[b]; k++) {
+        total_len += strlen(tops[b][k].term) + 1;
+      }
+      index->block_keywords[b] = calloc(total_len, 1);
+      if (!index->block_keywords[b]) {
+        free(tops);
+        free(top_counts);
+        goto build_fail;
+      }
+      for (size_t k = 0; k < top_counts[b]; k++) {
+        if (k > 0) {
+          strcat(index->block_keywords[b], ",");
+        }
+        strcat(index->block_keywords[b], tops[b][k].term);
+      }
+    }
+    free(tops);
+    free(top_counts);
+  }
+
+  project->keyword_index = index;
+  return true;
+
+build_fail:
+  if (postings) {
+    for (i = 0; i < posting_count; i++) {
+      free(postings[i].term);
+    }
+    free(postings);
+  }
+  project->keyword_index = index;
+  project_context_clear_keyword_index(project);
+  return false;
+}
 
 static char *dup_printf(const char *format, const char *value) {
   int needed;
@@ -493,6 +938,65 @@ static bool build_search_text_for_block(const ProjectInfoBlock *block, char **ou
   return *out_text != NULL;
 }
 
+static bool build_keyword_text_for_block(const ProjectInfoBlock *block, char **out_text) {
+  size_t size = 256;
+  size_t offset = 0;
+  char *buffer;
+
+  if (!out_text) {
+    return false;
+  }
+  *out_text = NULL;
+  buffer = calloc(size, 1);
+  if (!buffer) {
+    return false;
+  }
+
+  // Raw values only: avoid metadata labels such as "kind:symbol" that would
+  // make every symbol block match generic query words.
+  if (!append_text_part(&buffer, &size, &offset, "", block && block->id ? block->id : "") ||
+      !append_text_part(&buffer, &size, &offset, "", block && block->name ? block->name : "") ||
+      !append_text_part(&buffer, &size, &offset, "",
+                        block && block->qualified_name ? block->qualified_name : "") ||
+      !append_text_part(&buffer, &size, &offset, "",
+                        block && block->file_path ? block->file_path : "")) {
+    free(buffer);
+    return false;
+  }
+  if (block && block->kind == PROJECT_INFO_BLOCK_OBSERVABILITY) {
+    if (!append_text_part(&buffer, &size, &offset, "",
+                          observability_kind_label(block->observability_kind))) {
+      free(buffer);
+      return false;
+    }
+  }
+  if (block && block->node) {
+    if (!append_text_part(&buffer, &size, &offset, "",
+                          block->node->signature ? block->node->signature : "") ||
+        !append_text_part(&buffer, &size, &offset, "",
+                          block->node->docstring ? block->node->docstring : "") ||
+        !append_text_part(&buffer, &size, &offset, "",
+                          block->node->raw_content ? block->node->raw_content : "")) {
+      free(buffer);
+      return false;
+    }
+  }
+  if (block && block->origin == PROJECT_INFO_BLOCK_ORIGIN_PLANNED) {
+    if (!append_text_part(&buffer, &size, &offset, "", plan_kind_label(block->plan_kind)) ||
+        !append_text_part(&buffer, &size, &offset, "",
+                          block->desired_shape ? block->desired_shape : "") ||
+        !append_text_part(&buffer, &size, &offset, "",
+                          block->rationale ? block->rationale : "") ||
+        !append_text_part(&buffer, &size, &offset, "",
+                          block->anchor_list ? block->anchor_list : "")) {
+      free(buffer);
+      return false;
+    }
+  }
+  *out_text = buffer;
+  return true;
+}
+
 static int compare_search_hits_desc(const void *left, const void *right) {
   const SearchHitRank *a = left;
   const SearchHitRank *b = right;
@@ -518,8 +1022,10 @@ static void project_context_clear_search_index(ProjectContext *project) {
 
   for (i = 0; i < project->search_index_entry_count; i++) {
     free(project->search_index_entries[i].normalized_text);
+    free(project->search_index_entries[i].keyword_text);
     free(project->search_index_entries[i].related_blocks);
   }
+  project_context_clear_keyword_index(project);
   free(project->search_index_entries);
   project->search_index_entries = NULL;
   project->search_index_entry_count = 0;
@@ -1381,7 +1887,10 @@ static bool project_context_build_search_index(ProjectContext *project) {
   project->search_index_entry_count = registry->block_count;
   for (i = 0; i < registry->block_count; i++) {
     project->search_index_entries[i].block = &registry->blocks[i];
-    if (!build_search_text_for_block(&registry->blocks[i], &project->search_index_entries[i].normalized_text)) {
+    if (!build_search_text_for_block(&registry->blocks[i],
+                                     &project->search_index_entries[i].normalized_text) ||
+        !build_keyword_text_for_block(&registry->blocks[i],
+                                      &project->search_index_entries[i].keyword_text)) {
       project_context_clear_search_index(project);
       return false;
     }
@@ -1453,6 +1962,10 @@ static bool project_context_build_search_index(ProjectContext *project) {
   }
 
   project->search_index_ready = true;
+  if (!project_context_build_keyword_index(project)) {
+    project_context_clear_search_index(project);
+    return false;
+  }
   return true;
 }
 
@@ -1563,12 +2076,66 @@ bool project_context_build_tiered_context(ProjectContext *project,
   return true;
 }
 
+static bool append_matched_term(char **slot, const char *term) {
+  size_t old_len;
+  size_t term_len;
+  char *next;
+
+  if (!slot || !term) {
+    return false;
+  }
+  if (!*slot) {
+    *slot = strdup(term);
+    return *slot != NULL;
+  }
+  old_len = strlen(*slot);
+  term_len = strlen(term);
+  next = realloc(*slot, old_len + 1 + term_len + 1);
+  if (!next) {
+    return false;
+  }
+  next[old_len] = ',';
+  memcpy(next + old_len + 1, term, term_len + 1);
+  *slot = next;
+  return true;
+}
+
+static const KeywordTerm *find_keyword_term(const ProjectKeywordIndex *index,
+                                            const char *term) {
+  size_t low;
+  size_t high;
+
+  if (!index || !term || index->term_count == 0) {
+    return NULL;
+  }
+  low = 0;
+  high = index->term_count;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    int cmp = strcmp(index->terms[mid].term, term);
+    if (cmp == 0) {
+      return &index->terms[mid];
+    }
+    if (cmp < 0) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return NULL;
+}
+
 bool project_context_search_info_blocks(ProjectContext *project,
                                         const ProjectSearchRequest *request,
                                         ProjectSearchResult *out_result) {
   const ProjectInfoBlockRegistry *registry;
+  ProjectKeywordIndex *keyword_index;
   char *normalized_query = NULL;
   SearchHitRank *ranked_hits = NULL;
+  TokenOccList query_tokens = {0};
+  double *keyword_scores = NULL;
+  size_t *keyword_match_counts = NULL;
+  char **matched_terms = NULL;
   size_t hit_count = 0;
   size_t i;
 
@@ -1578,22 +2145,68 @@ bool project_context_search_info_blocks(ProjectContext *project,
 
   memset(out_result, 0, sizeof(*out_result));
   registry = project_context_get_info_block_registry(project);
-  if (!registry || !project_context_build_search_index(project)) {
+  if (!registry || !project_context_build_search_index(project) ||
+      !project_context_build_keyword_index(project)) {
     return false;
   }
+  keyword_index = (ProjectKeywordIndex *)project->keyword_index;
 
   if (request->query_text) {
     normalized_query = normalize_text_dup(request->query_text);
     if (!normalized_query) {
       return false;
     }
+    if (!tokenize_text_into(request->query_text, 1.0, &query_tokens)) {
+      free(normalized_query);
+      return false;
+    }
+    token_occ_list_finalize(&query_tokens);
+  }
+  bool query_requires_all = false;
+  if (query_tokens.count > 1 && request->query_text) {
+    query_requires_all = true;
+    for (const char *p = request->query_text; *p; p++) {
+      if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        query_requires_all = false;
+        break;
+      }
+    }
   }
 
   if (registry->block_count > 0) {
     ranked_hits = calloc(registry->block_count, sizeof(*ranked_hits));
-    if (!ranked_hits) {
+    keyword_scores = calloc(registry->block_count, sizeof(*keyword_scores));
+    keyword_match_counts =
+        calloc(registry->block_count, sizeof(*keyword_match_counts));
+    matched_terms = calloc(registry->block_count, sizeof(*matched_terms));
+    if (!ranked_hits || !keyword_scores || !keyword_match_counts || !matched_terms) {
       free(normalized_query);
+      token_occ_list_free(&query_tokens);
+      free(ranked_hits);
+      free(keyword_scores);
+      free(keyword_match_counts);
+      free(matched_terms);
       return false;
+    }
+  }
+
+  for (size_t q = 0; q < query_tokens.count; q++) {
+    const KeywordTerm *term = find_keyword_term(keyword_index, query_tokens.items[q].term);
+    if (!term) {
+      continue;
+    }
+    for (size_t p = term->start; p < term->start + term->count; p++) {
+      const KeywordPosting *posting = &keyword_index->postings[p];
+      if (posting->block_index >= registry->block_count) {
+        continue;
+      }
+      double normalized_tf = (posting->weight * 2.2) / (posting->weight + 1.2);
+      keyword_scores[posting->block_index] += term->idf * normalized_tf;
+      keyword_match_counts[posting->block_index]++;
+      if (!append_matched_term(&matched_terms[posting->block_index],
+                               query_tokens.items[q].term)) {
+        goto search_fail;
+      }
     }
   }
 
@@ -1603,7 +2216,10 @@ bool project_context_search_info_blocks(ProjectContext *project,
     size_t score = 0;
     bool relationship_match = false;
     bool name_match = false;
-    bool text_match = false;
+    bool keyword_ok = keyword_match_counts[i] > 0 &&
+                      (!query_requires_all ||
+                       keyword_match_counts[i] >= query_tokens.count);
+    bool text_match = keyword_ok;
 
     if (!block || block->tier < request->min_tier || block->tier > request->max_tier) {
       continue;
@@ -1619,15 +2235,28 @@ bool project_context_search_info_blocks(ProjectContext *project,
       continue;
     }
 
+    if (keyword_ok) {
+      score += (size_t)(keyword_scores[i] * 100.0);
+      if (score == 0) {
+        score = 1;
+      }
+      for (size_t q = 0; q < query_tokens.count; q++) {
+        if (keyword_index && keyword_index->block_keywords &&
+            block_keyword_list_contains(keyword_index->block_keywords[i],
+                                        query_tokens.items[q].term)) {
+          score += 20;
+        }
+      }
+    }
+
     if (normalized_query && normalized_query[0] != '\0') {
       char *normalized_name = normalize_text_dup(block->name ? block->name : "");
-      char *normalized_qualified = normalize_text_dup(block->qualified_name ? block->qualified_name : "");
+      char *normalized_qualified =
+          normalize_text_dup(block->qualified_name ? block->qualified_name : "");
       if (!normalized_name || !normalized_qualified) {
         free(normalized_name);
         free(normalized_qualified);
-        free(normalized_query);
-        free(ranked_hits);
-        return false;
+        goto search_fail;
       }
 
       if (contains_normalized_text(normalized_name, normalized_query) ||
@@ -1641,6 +2270,13 @@ bool project_context_search_info_blocks(ProjectContext *project,
       if (contains_normalized_text(entry->normalized_text, normalized_query)) {
         text_match = true;
         score += 60;
+      }
+      for (size_t q = 0; q < query_tokens.count; q++) {
+        if (contains_normalized_text(normalized_name, query_tokens.items[q].term) ||
+            contains_normalized_text(normalized_qualified, query_tokens.items[q].term)) {
+          name_match = true;
+          break;
+        }
       }
 
       free(normalized_name);
@@ -1666,7 +2302,8 @@ bool project_context_search_info_blocks(ProjectContext *project,
       for (size_t j = 0; j < entry->related_block_count; j++) {
         const ProjectInfoBlock *related = entry->related_blocks[j];
         if ((request->anchor_symbol &&
-             ((related->qualified_name && strcmp(related->qualified_name, request->anchor_symbol) == 0) ||
+             ((related->qualified_name &&
+               strcmp(related->qualified_name, request->anchor_symbol) == 0) ||
               (related->name && strcmp(related->name, request->anchor_symbol) == 0))) ||
             (request->anchor_file_path && related->file_path &&
              strcmp(related->file_path, request->anchor_file_path) == 0)) {
@@ -1683,9 +2320,15 @@ bool project_context_search_info_blocks(ProjectContext *project,
 
     ranked_hits[hit_count].hit.block = block;
     ranked_hits[hit_count].hit.score = score;
-    ranked_hits[hit_count].hit.name_match = name_match;
+    ranked_hits[hit_count].hit.name_match = name_match || keyword_ok;
     ranked_hits[hit_count].hit.text_match = text_match;
     ranked_hits[hit_count].hit.relationship_match = relationship_match;
+    ranked_hits[hit_count].hit.matched_terms =
+        matched_terms[i] ? matched_terms[i] : strdup("");
+    matched_terms[i] = NULL;
+    if (!ranked_hits[hit_count].hit.matched_terms) {
+      goto search_fail;
+    }
     ranked_hits[hit_count].original_index = hit_count;
     hit_count++;
   }
@@ -1701,18 +2344,344 @@ bool project_context_search_info_blocks(ProjectContext *project,
   if (hit_count > 0) {
     out_result->hits = calloc(hit_count, sizeof(*out_result->hits));
     if (!out_result->hits) {
-      free(normalized_query);
-      free(ranked_hits);
-      return false;
+      goto search_fail;
     }
     for (i = 0; i < hit_count; i++) {
       out_result->hits[i] = ranked_hits[i].hit;
+      ranked_hits[i].hit.matched_terms = NULL;
     }
   }
   out_result->hit_count = hit_count;
 
+  for (i = 0; i < registry->block_count; i++) {
+    free(matched_terms ? matched_terms[i] : NULL);
+  }
   free(normalized_query);
+  token_occ_list_free(&query_tokens);
   free(ranked_hits);
+  free(keyword_scores);
+  free(keyword_match_counts);
+  free(matched_terms);
+  return true;
+
+search_fail:
+  for (i = 0; i < registry->block_count; i++) {
+    free(matched_terms ? matched_terms[i] : NULL);
+  }
+  if (ranked_hits) {
+    for (i = 0; i < registry->block_count; i++) {
+      free(ranked_hits[i].hit.matched_terms);
+    }
+  }
+  if (out_result->hits) {
+    for (i = 0; i < out_result->hit_count; i++) {
+      free(out_result->hits[i].matched_terms);
+    }
+    free(out_result->hits);
+  }
+  free(normalized_query);
+  token_occ_list_free(&query_tokens);
+  free(ranked_hits);
+  free(keyword_scores);
+  free(keyword_match_counts);
+  free(matched_terms);
+  memset(out_result, 0, sizeof(*out_result));
+  return false;
+}
+
+const char *project_context_block_core_keywords(ProjectContext *project, const char *block_id) {
+  const ProjectInfoBlockRegistry *registry;
+  ProjectKeywordIndex *index;
+
+  if (!project || !block_id) {
+    return NULL;
+  }
+  registry = project_context_get_info_block_registry(project);
+  if (!registry || !project_context_build_search_index(project) ||
+      !project_context_build_keyword_index(project)) {
+    return NULL;
+  }
+  index = (ProjectKeywordIndex *)project->keyword_index;
+  if (!index || !index->block_keywords) {
+    return NULL;
+  }
+  for (size_t i = 0; i < registry->block_count; i++) {
+    if (registry->blocks[i].id && strcmp(registry->blocks[i].id, block_id) == 0) {
+      return index->block_keywords[i];
+    }
+  }
+  return NULL;
+}
+
+static bool snap_write_u32(FILE *file, uint32_t value) {
+  return fwrite(&value, sizeof(value), 1, file) == 1;
+}
+
+static bool snap_write_u64(FILE *file, uint64_t value) {
+  return fwrite(&value, sizeof(value), 1, file) == 1;
+}
+
+static bool snap_write_i32(FILE *file, int32_t value) {
+  return fwrite(&value, sizeof(value), 1, file) == 1;
+}
+
+static bool snap_write_f32(FILE *file, float value) {
+  return fwrite(&value, sizeof(value), 1, file) == 1;
+}
+
+static bool snap_write_string(FILE *file, const char *value) {
+  uint64_t len = value ? (uint64_t)strlen(value) : 0;
+  if (!snap_write_u64(file, len)) {
+    return false;
+  }
+  return len == 0 || fwrite(value, 1, (size_t)len, file) == (size_t)len;
+}
+
+static bool snap_read_u32(FILE *file, uint32_t *out) {
+  return out && fread(out, sizeof(*out), 1, file) == 1;
+}
+
+static bool snap_read_u64(FILE *file, uint64_t *out) {
+  return out && fread(out, sizeof(*out), 1, file) == 1;
+}
+
+static bool snap_read_i32(FILE *file, int32_t *out) {
+  return out && fread(out, sizeof(*out), 1, file) == 1;
+}
+
+static bool snap_read_f32(FILE *file, float *out) {
+  return out && fread(out, sizeof(*out), 1, file) == 1;
+}
+
+static char *snap_read_string(FILE *file) {
+  uint64_t len = 0;
+  char *value;
+  if (!snap_read_u64(file, &len) || len > (uint64_t)(256ULL * 1024ULL * 1024ULL)) {
+    return NULL;
+  }
+  value = malloc((size_t)len + 1);
+  if (!value) {
+    return NULL;
+  }
+  if (len > 0 && fread(value, 1, (size_t)len, file) != (size_t)len) {
+    free(value);
+    return NULL;
+  }
+  value[len] = '\0';
+  return value;
+}
+
+bool project_context_derived_snapshot_save(ProjectContext *project, const char *path) {
+  FILE *file;
+  const ProjectInfoBlockRegistry *registry;
+  static const char magic[8] = {'S', 'C', 'M', 'X', 'M', 'A', 'P', '1'};
+
+  if (!project || !path) {
+    return false;
+  }
+  registry = project_context_get_info_block_registry(project);
+  if (!registry || !project_context_build_search_index(project)) {
+    return false;
+  }
+  file = fopen(path, "wb");
+  if (!file) {
+    return false;
+  }
+  bool ok = fwrite(magic, 1, sizeof(magic), file) == sizeof(magic) &&
+            snap_write_u32(file, 1) && snap_write_u64(file, (uint64_t)registry->block_count);
+  for (size_t i = 0; ok && i < registry->block_count; i++) {
+    const ProjectInfoBlock *block = &registry->blocks[i];
+    const struct ProjectSearchIndexEntry *entry = &project->search_index_entries[i];
+    ok = snap_write_string(file, block->id) && snap_write_string(file, block->name) &&
+         snap_write_string(file, block->qualified_name) &&
+         snap_write_string(file, block->file_path) &&
+         snap_write_string(file, block->provenance) &&
+         snap_write_string(file, block->desired_shape) &&
+         snap_write_string(file, block->rationale) &&
+         snap_write_string(file, block->anchor_list) &&
+         snap_write_i32(file, (int32_t)block->node_type) &&
+         snap_write_i32(file, (int32_t)block->language) &&
+         snap_write_i32(file, (int32_t)block->kind) &&
+         snap_write_i32(file, (int32_t)block->observability_kind) &&
+         snap_write_i32(file, (int32_t)block->tier) &&
+         snap_write_i32(file, (int32_t)block->origin) &&
+         snap_write_i32(file, (int32_t)block->lifecycle) &&
+         snap_write_i32(file, (int32_t)block->plan_kind) &&
+         snap_write_u64(file, (uint64_t)block->estimated_tokens) &&
+         snap_write_u64(file, (uint64_t)block->related_symbol_count) &&
+         snap_write_f32(file, block->confidence) &&
+         snap_write_string(file, entry->normalized_text) &&
+         snap_write_string(file, entry->keyword_text);
+    if (!ok) {
+      break;
+    }
+    uint64_t related_count = 0;
+    for (size_t r = 0; r < entry->related_block_count; r++) {
+      const ProjectInfoBlock *related = entry->related_blocks[r];
+      if (related >= registry->blocks && related < registry->blocks + registry->block_count) {
+        related_count++;
+      }
+    }
+    ok = snap_write_u64(file, related_count);
+    for (size_t r = 0; ok && r < entry->related_block_count; r++) {
+      const ProjectInfoBlock *related = entry->related_blocks[r];
+      if (related >= registry->blocks && related < registry->blocks + registry->block_count) {
+        ok = snap_write_u64(file, (uint64_t)(related - registry->blocks));
+      }
+    }
+  }
+  fclose(file);
+  if (!ok) {
+    remove(path);
+  }
+  return ok;
+}
+
+static void snap_free_partial_blocks(ProjectInfoBlock *blocks, size_t count) {
+  if (!blocks) {
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    info_block_release(&blocks[i]);
+  }
+  free(blocks);
+}
+
+static void snap_free_partial_entries(struct ProjectSearchIndexEntry *entries, size_t count) {
+  if (!entries) {
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    free(entries[i].normalized_text);
+    free(entries[i].keyword_text);
+    free(entries[i].related_blocks);
+  }
+  free(entries);
+}
+
+bool project_context_derived_snapshot_load(ProjectContext *project, const char *path) {
+  FILE *file;
+  char magic[8];
+  uint32_t version = 0;
+  uint64_t block_count = 0;
+  static const char expected_magic[8] = {'S', 'C', 'M', 'X', 'M', 'A', 'P', '1'};
+  ProjectInfoBlock *blocks = NULL;
+  struct ProjectSearchIndexEntry *entries = NULL;
+
+  if (!project || !path) {
+    return false;
+  }
+  file = fopen(path, "rb");
+  if (!file) {
+    return false;
+  }
+  bool ok = fread(magic, 1, sizeof(magic), file) == sizeof(magic) &&
+            memcmp(magic, expected_magic, sizeof(magic)) == 0 &&
+            snap_read_u32(file, &version) && version == 1 &&
+            snap_read_u64(file, &block_count) && block_count <= 10000000ULL;
+  if (!ok) {
+    fclose(file);
+    return false;
+  }
+  if (block_count > 0) {
+    blocks = calloc((size_t)block_count, sizeof(*blocks));
+    entries = calloc((size_t)block_count, sizeof(*entries));
+    if (!blocks || !entries) {
+      snap_free_partial_blocks(blocks, (size_t)block_count);
+      snap_free_partial_entries(entries, (size_t)block_count);
+      fclose(file);
+      return false;
+    }
+  }
+  for (size_t i = 0; ok && i < (size_t)block_count; i++) {
+    ProjectInfoBlock *block = &blocks[i];
+    int32_t node_type = 0, language = 0, kind = 0, obs_kind = 0, tier = 0;
+    int32_t origin = 0, lifecycle = 0, plan_kind = 0;
+    uint64_t estimated_tokens = 0, related_symbols = 0;
+    float confidence = 0.0f;
+    block->id = snap_read_string(file);
+    block->name = snap_read_string(file);
+    block->qualified_name = snap_read_string(file);
+    block->file_path = snap_read_string(file);
+    block->provenance = snap_read_string(file);
+    block->desired_shape = snap_read_string(file);
+    block->rationale = snap_read_string(file);
+    block->anchor_list = snap_read_string(file);
+    ok = block->id && block->name && block->qualified_name && block->file_path &&
+         block->provenance && block->desired_shape && block->rationale && block->anchor_list &&
+         snap_read_i32(file, &node_type) && snap_read_i32(file, &language) &&
+         snap_read_i32(file, &kind) && snap_read_i32(file, &obs_kind) &&
+         snap_read_i32(file, &tier) && snap_read_i32(file, &origin) &&
+         snap_read_i32(file, &lifecycle) && snap_read_i32(file, &plan_kind) &&
+         snap_read_u64(file, &estimated_tokens) && snap_read_u64(file, &related_symbols) &&
+         snap_read_f32(file, &confidence);
+    block->node_type = node_type;
+    block->language = language;
+    block->kind = kind;
+    block->observability_kind = obs_kind;
+    block->tier = tier;
+    block->origin = origin;
+    block->lifecycle = lifecycle;
+    block->plan_kind = plan_kind;
+    block->estimated_tokens = (size_t)estimated_tokens;
+    block->related_symbol_count = (size_t)related_symbols;
+    block->confidence = confidence;
+    block->node = NULL;
+    if (!ok) {
+      break;
+    }
+    entries[i].block = block;
+    entries[i].normalized_text = snap_read_string(file);
+    entries[i].keyword_text = snap_read_string(file);
+    ok = entries[i].normalized_text && entries[i].keyword_text;
+    if (!ok) {
+      break;
+    }
+    uint64_t related_count = 0;
+    if (!snap_read_u64(file, &related_count) || related_count > block_count) {
+      ok = false;
+      break;
+    }
+    if (related_count > 0) {
+      entries[i].related_blocks = calloc((size_t)related_count, sizeof(*entries[i].related_blocks));
+      if (!entries[i].related_blocks) {
+        ok = false;
+        break;
+      }
+      entries[i].related_block_count = (size_t)related_count;
+      entries[i].related_block_capacity = (size_t)related_count;
+      for (uint64_t r = 0; r < related_count; r++) {
+        uint64_t related_index = 0;
+        if (!snap_read_u64(file, &related_index) || related_index >= block_count) {
+          ok = false;
+          break;
+        }
+        entries[i].related_blocks[r] = &blocks[related_index];
+      }
+    }
+  }
+  fclose(file);
+  if (!ok) {
+    snap_free_partial_blocks(blocks, (size_t)block_count);
+    snap_free_partial_entries(entries, (size_t)block_count);
+    return false;
+  }
+
+  project_context_clear_info_blocks(project);
+  memset(&project->info_block_registry, 0, sizeof(project->info_block_registry));
+  project->info_block_registry.blocks = blocks;
+  project->info_block_registry.block_count = (size_t)block_count;
+  for (size_t i = 0; i < (size_t)block_count; i++) {
+    if (blocks[i].tier >= 0 && blocks[i].tier <= 4) {
+      project->info_block_registry.tier_counts[blocks[i].tier]++;
+    }
+  }
+  project->info_block_registry_ready = true;
+  project->search_index_entries = entries;
+  project->search_index_entry_count = (size_t)block_count;
+  project->search_index_ready = true;
+  project->keyword_index = NULL;
+  project->ir_ready = false;
   return true;
 }
 
@@ -1914,7 +2883,12 @@ void project_search_result_free(ProjectSearchResult *result) {
   if (!result) {
     return;
   }
-
+  if (result->hits) {
+    for (size_t i = 0; i < result->hit_count; i++) {
+      free(result->hits[i].matched_terms);
+      result->hits[i].matched_terms = NULL;
+    }
+  }
   free(result->hits);
   memset(result, 0, sizeof(*result));
 }
